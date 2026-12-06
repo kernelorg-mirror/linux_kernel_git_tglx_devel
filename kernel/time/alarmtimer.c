@@ -79,10 +79,27 @@ bool alarmtimer_has_rtcdev(void)
 }
 EXPORT_SYMBOL_GPL(alarmtimer_has_rtcdev);
 
+#ifdef CONFIG_SUSPEND
+static int alarmtimer_setup_pdev(struct device *dev)
+{
+	struct platform_device *pdev;
+
+	pdev = platform_device_register_data(dev, "alarmtimer", PLATFORM_DEVID_AUTO, NULL, 0);
+	if (IS_ERR(pdev))
+		return PTR_ERR(pdev);
+
+	device_init_wakeup(&pdev->dev, true);
+	/* Store it for the PM notifier check */
+	WRITE_ONCE(wakeup_ctl.alarm_dev, &pdev->dev);
+	return 0;
+}
+#else
+static int alarmtimer_setup_pdev(struct device *dev) { return 0; }
+#endif
+
 static int alarmtimer_rtc_add_device(struct device *dev)
 {
 	struct rtc_device *rtc = to_rtc_device(dev);
-	struct platform_device *pdev;
 
 	if (wakeup_ctl.rtc)
 		return -EBUSY;
@@ -92,22 +109,19 @@ static int alarmtimer_rtc_add_device(struct device *dev)
 	if (!device_may_wakeup(rtc->dev.parent))
 		return -1;
 
-	pdev = platform_device_register_data(dev, "alarmtimer",
-					     PLATFORM_DEVID_AUTO, NULL, 0);
-	if (IS_ERR(pdev))
-		return PTR_ERR(pdev);
-
-	if (!try_module_get(rtc->owner)) {
-		platform_device_unregister(pdev);
+	if (!try_module_get(rtc->owner))
 		return -1;
+
+	int err = alarmtimer_setup_pdev(dev);
+
+	if (err) {
+		module_put(rtc->owner);
+		return err;
 	}
 
-	device_init_wakeup(&pdev->dev, true);
-	WRITE_ONCE(wakeup_ctl.rtc, rtc);
 	/* Hold a reference so it doesn't go away */
 	get_device(dev);
-	/* Store it for the PM notifier check */
-	WRITE_ONCE(wakeup_ctl.alarm_dev, &pdev->dev);
+	WRITE_ONCE(wakeup_ctl.rtc, rtc);
 
 	return 0;
 }
@@ -204,7 +218,7 @@ ktime_t alarm_expires_remaining(const struct alarm *alarm)
 }
 EXPORT_SYMBOL_GPL(alarm_expires_remaining);
 
-#ifdef CONFIG_RTC_CLASS
+#if defined(CONFIG_RTC_CLASS) && defined(CONFIG_SUSPEND)
 
 #define ALARMTIMER_MIN_SUSPEND_DELTA_NS		(2 * NSEC_PER_SEC)
 #define ALARMTIMER_WAKEUP_MARGIN_MS		100U
@@ -352,15 +366,29 @@ static int alarmtimer_pm_notify(struct notifier_block *nb,
 	return NOTIFY_DONE;
 }
 
-static void __init alarmtimer_pm_notifier_setup(void)
+static const struct dev_pm_ops alarmtimer_pm_ops = {
+	.suspend	= alarmtimer_suspend,
+	.resume		= alarmtimer_resume,
+};
+
+static struct platform_driver alarmtimer_driver = {
+	.driver = {
+		.name	= "alarmtimer",
+		.pm	= &alarmtimer_pm_ops,
+	}
+};
+
+static int __init alarmtimer_register_driver(void)
 {
-	pm_notifier(alarmtimer_pm_notify, 0);
+	int ret = platform_driver_register(&alarmtimer_driver);
+
+	if (!ret)
+		pm_notifier(alarmtimer_pm_notify, 0);
+	return ret;
 }
 
 #else
-static int alarmtimer_suspend(struct device *dev) { return 0; }
-static int alarmtimer_resume(struct device *dev) { return 0; }
-static inline void alarmtimer_pm_notifier_setup(void) { }
+static inline int alarmtimer_register_driver(void) { return 0; }
 #endif
 
 static void __alarm_init(struct alarm *alarm, enum alarmtimer_type type,
@@ -502,7 +530,7 @@ EXPORT_SYMBOL_GPL(alarm_forward_now);
 
 static void alarmtimer_freezerset(ktime_t absexp, enum alarmtimer_type type)
 {
-	if (WARN_ON_ONCE(type >= ALARM_NUMTYPE))
+	if (!IS_ENABLED(CONFIG_SUSPEND) || WARN_ON_ONCE(type >= ALARM_NUMTYPE))
 		return;
 
 	struct alarm_base *base = &alarm_bases[type];
@@ -860,20 +888,6 @@ const struct k_clock alarm_clock = {
 };
 #endif /* CONFIG_POSIX_TIMERS */
 
-
-/* Suspend hook structures */
-static const struct dev_pm_ops alarmtimer_pm_ops = {
-	.suspend	= alarmtimer_suspend,
-	.resume		= alarmtimer_resume,
-};
-
-static struct platform_driver alarmtimer_driver = {
-	.driver = {
-		.name	= "alarmtimer",
-		.pm	= &alarmtimer_pm_ops,
-	}
-};
-
 static void get_boottime_timespec(struct timespec64 *tp)
 {
 	ktime_get_boottime_ts64(tp);
@@ -907,13 +921,9 @@ static int __init alarmtimer_init(void)
 	if (error)
 		return error;
 
-	error = platform_driver_register(&alarmtimer_driver);
-	if (error) {
+	error = alarmtimer_register_driver();
+	if (error)
 		alarmtimer_rtc_interface_remove();
-		return error;
-	}
-
-	alarmtimer_pm_notifier_setup();
-	return 0;
+	return error;
 }
 device_initcall(alarmtimer_init);
